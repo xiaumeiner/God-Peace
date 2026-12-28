@@ -9,3 +9,9 @@ __pycache__/
 *.pyc
 *.pyo
 *.log
+
+# Local Rust builds, signed clients and live smoke artifacts
+/visage-esp/target/
+/visage-esp/final-release/
+/check_live_gta.py
+/native-tls-live.png

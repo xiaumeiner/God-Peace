@@ -39,6 +39,7 @@ const OPTIONAL64: u16 = 0x20b;
 const BASERELOC: usize = 5;
 const IMPORT: usize = 1;
 const EXCEPTION: usize = 3;
+const TLS: usize = 9;
 const MAX_IMAGE_SIZE: usize = 256 * 1024 * 1024;
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
@@ -426,6 +427,8 @@ pub unsafe fn run(bytes: &[u8]) -> Result<(), String> {
     log_loader_panic("mapped loader: relocations applied\n");
     resolve_imports(base.cast(), &image)?;
     log_loader_panic("mapped loader: imports resolved\n");
+    register_tls(base.cast(), &image)?;
+    log_loader_panic("mapped loader: static TLS registered\n");
     protect_sections(base.cast(), &image)?;
     log_loader_panic("mapped loader: sections protected\n");
     register_exceptions(base.cast(), &image)?;
@@ -671,6 +674,120 @@ unsafe fn register_exceptions(base: *mut u8, image: &Image) -> Result<(), String
     ) == 0
     {
         return Err("RtlAddFunctionTable failed".into());
+    }
+    Ok(())
+}
+
+#[repr(C)]
+struct TlsDirectory {
+    raw_start: u64,
+    raw_end: u64,
+    index_address: u64,
+    callbacks: u64,
+    zero_fill: u32,
+    characteristics: u32,
+}
+
+/// Register the mapped image's static TLS with the native Windows loader.
+/// RtlAddFunctionTable only registers unwind information; it does not create
+/// the per-thread blocks that Rust accesses through GS:[0x58].
+unsafe fn register_tls(base: *mut u8, image: &Image) -> Result<(), String> {
+    let (rva, size) = image.directories[TLS];
+    if size == 0 {
+        return Ok(());
+    }
+    if rva == 0 {
+        return Err("payload has a null TLS directory address".into());
+    }
+    if size as usize != size_of::<TlsDirectory>() {
+        return Err("payload has an invalid TLS directory".into());
+    }
+    let tls = &*base.add(rva as usize).cast::<TlsDirectory>();
+    for (address, field_size) in [
+        (tls.index_address, 4_usize),
+        (tls.raw_start, 1),
+        (tls.raw_end, 1),
+    ] {
+        let offset = (address as usize)
+            .checked_sub(base as usize)
+            .ok_or_else(|| "payload TLS address is outside its image".to_owned())?;
+        image_range(image.size, offset, field_size)?;
+    }
+    let raw_start_offset = (tls.raw_start as usize)
+        .checked_sub(base as usize)
+        .ok_or_else(|| "payload TLS raw start is outside its image".to_owned())?;
+    let raw_size = (tls.raw_end as usize)
+        .checked_sub(tls.raw_start as usize)
+        .and_then(|size| size.checked_add(tls.zero_fill as usize))
+        .ok_or_else(|| "payload TLS raw-data size overflow".to_owned())?;
+    if raw_size != 0 {
+        image_range(image.size, raw_start_offset, raw_size)?;
+    }
+    if tls.raw_end < tls.raw_start {
+        return Err("payload has invalid TLS raw-data addresses".into());
+    }
+    if tls.callbacks != 0 {
+        let callbacks = (tls.callbacks as usize)
+            .checked_sub(base as usize)
+            .ok_or_else(|| "payload TLS callbacks are outside its image".to_owned())?;
+        image_range(image.size, callbacks, 8)?;
+    }
+
+    let ntdll_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
+    if ntdll.is_null() {
+        return Err("GetModuleHandleW(ntdll) failed".into());
+    }
+    let directory = GetProcAddress(ntdll, c"RtlImageDirectoryEntryToData".as_ptr().cast())
+        .ok_or_else(|| "RtlImageDirectoryEntryToData is unavailable".to_owned())?;
+    // This call site and its containing function were verified against the
+    // installed ntdll. Both guards are mandatory: these are private routines,
+    // so an OS update must never turn a stale offset into an indirect call.
+    let call_site = (directory as usize)
+        .checked_sub(0x787)
+        .ok_or_else(|| "invalid ntdll address".to_owned())? as *const u8;
+    let caller: [u8; 32] = [
+        0x44, 0x8d, 0x46, 0x09, 0x4c, 0x8d, 0x4c, 0x24, 0x34, 0xb2, 0x01, 0x48, 0x8b, 0x49, 0x30,
+        0xe8, 0x73, 0x07, 0x00, 0x00, 0x48, 0x8b, 0xd8, 0x48, 0x85, 0xc0, 0x0f, 0x84, 0x5f, 0x02,
+        0x00, 0x00,
+    ];
+    if slice::from_raw_parts(call_site, caller.len()) != caller {
+        return Err("unsupported ntdll TLS registration call site".into());
+    }
+    let start = call_site.sub(0x79);
+    let prologue: [u8; 25] = [
+        0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x5b, 0x10, 0x49, 0x89, 0x73, 0x18, 0x57, 0x41, 0x54, 0x41,
+        0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xec, 0x00, 0x01,
+    ];
+    if slice::from_raw_parts(start, prologue.len()) != prologue {
+        return Err("unsupported ntdll static TLS registration routine".into());
+    }
+    type HandleTlsData = unsafe extern "system" fn(*mut c_void) -> i32;
+    let register: HandleTlsData = std::mem::transmute(start);
+    // Minimal LDR_DATA_TABLE_ENTRY fields consumed by this ntdll routine.
+    // It allocates the native TLS index, updates existing threads, and links
+    // the module into the loader's list used when new threads are created.
+    // The native loader keeps this module pointer in its TLS list. Pin it for
+    // the rest of the process: returning from this function must not leave a
+    // dangling pointer for threads created after the client has started.
+    #[repr(C, align(16))]
+    struct SyntheticLdrEntry([u8; 0x200]);
+    let mut entry = Box::new(SyntheticLdrEntry([0; 0x200]));
+    std::ptr::write_unaligned(entry.0.as_mut_ptr().add(0x30).cast::<*mut u8>(), base);
+    std::ptr::write_unaligned(
+        entry.0.as_mut_ptr().add(0x40).cast::<u32>(),
+        image.size as u32,
+    );
+    let status = register(entry.0.as_mut_ptr().cast());
+    let _entry = Box::into_raw(entry);
+    if status < 0 {
+        return Err(format!(
+            "native static TLS registration failed: 0x{:08X}",
+            status as u32
+        ));
+    }
+    if *(tls.index_address as *const u32) == u32::MAX {
+        return Err("native static TLS registration returned no TLS index".into());
     }
     Ok(())
 }
