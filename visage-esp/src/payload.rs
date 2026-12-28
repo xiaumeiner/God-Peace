@@ -10,11 +10,12 @@ use std::{
     slice,
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, MAX_PATH},
+    Foundation::{CloseHandle, GetLastError, MAX_PATH, WAIT_FAILED},
     System::{
         Diagnostics::Debug::{
-            RtlAddFunctionTable, IMAGE_NT_HEADERS64, IMAGE_RUNTIME_FUNCTION_ENTRY,
-            IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, IMAGE_SECTION_HEADER,
+            AddVectoredExceptionHandler, RtlAddFunctionTable, CONTEXT, EXCEPTION_POINTERS,
+            IMAGE_NT_HEADERS64, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_SCN_MEM_EXECUTE,
+            IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, IMAGE_SECTION_HEADER,
         },
         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         Memory::{
@@ -24,9 +25,9 @@ use windows_sys::Win32::{
         },
         SystemServices::{
             IMAGE_BASE_RELOCATION, IMAGE_DOS_HEADER, IMAGE_IMPORT_DESCRIPTOR,
-            IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64, IMAGE_TLS_DIRECTORY64,
+            IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64,
         },
-        Threading::{TlsAlloc, TlsSetValue, TLS_OUT_OF_INDEXES},
+        Threading::{CreateThread, GetExitCodeThread, WaitForSingleObject, INFINITE},
         WindowsProgramming::IMAGE_THUNK_DATA64,
     },
 };
@@ -37,10 +38,74 @@ const AMD64: u16 = 0x8664;
 const OPTIONAL64: u16 = 0x20b;
 const BASERELOC: usize = 5;
 const IMPORT: usize = 1;
-const TLS: usize = 9;
 const EXCEPTION: usize = 3;
 const MAX_IMAGE_SIZE: usize = 256 * 1024 * 1024;
-const DLL_PROCESS_ATTACH: u32 = 1;
+const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+struct ClientThread {
+    base: *mut u8,
+    image: Image,
+}
+
+unsafe extern "system" fn client_thread_entry(parameter: *mut c_void) -> u32 {
+    let context = Box::from_raw(parameter.cast::<ClientThread>());
+    let entry: unsafe extern "C" fn() -> i32 =
+        std::mem::transmute(context.base.add(context.image.entry as usize));
+    log_loader_panic("mapped loader: entering CRT on client thread\n");
+    entry() as u32
+}
+
+static mut MAPPED_BASE: *mut u8 = null_mut();
+static mut MAPPED_SIZE: usize = 0;
+
+unsafe extern "system" fn mapped_exception_filter(info: *mut EXCEPTION_POINTERS) -> i32 {
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let record = (*info).ExceptionRecord;
+    let context = (*info).ContextRecord.cast::<CONTEXT>();
+    if record.is_null() || context.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let code = (*record).ExceptionCode;
+    let address = (*record).ExceptionAddress;
+    let base = MAPPED_BASE;
+    let size = MAPPED_SIZE;
+    let in_image = !base.is_null()
+        && (address as usize) >= base as usize
+        && (address as usize) < base as usize + size;
+    let offset = (address as usize).wrapping_sub(base as usize);
+    let message = format!(
+        "mapped exception 0x{code:08X} at {address:p} (base {base:p}, size 0x{size:X}, \
+in_image={in_image}, image_offset=0x{offset:X}) RIP={:#X} RSP={:#X} RBP={:#X}\n",
+        (*context).Rip,
+        (*context).Rsp,
+        (*context).Rbp,
+    );
+    log_loader_panic(&message);
+    // This handler must not resume faulting instructions. Leave the original
+    // exception and its code intact for Windows Error Reporting and callers.
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+fn log_loader_panic(message: &str) {
+    use std::io::Write;
+    let Some(directory) = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|home| home.join("Documents").join("godplays"))
+    else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&directory);
+    let path = directory.join("loader-panic.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(message.as_bytes());
+    }
+}
 
 fn checked(bytes: &[u8], offset: usize, size: usize) -> Result<usize, String> {
     offset
@@ -329,6 +394,7 @@ pub unsafe fn run_embedded() -> Result<(), String> {
 }
 
 pub unsafe fn run(bytes: &[u8]) -> Result<(), String> {
+    log_loader_panic("mapped loader: start\n");
     let image = parse(bytes)?;
     let allocation = VirtualAlloc(
         null_mut(),
@@ -340,21 +406,76 @@ pub unsafe fn run(bytes: &[u8]) -> Result<(), String> {
     if base.is_null() {
         return Err(format!("VirtualAlloc failed: {}", GetLastError()));
     }
+    MAPPED_BASE = base.cast();
+    MAPPED_SIZE = image.size;
+    log_loader_panic(&format!(
+        "mapped loader: base={base:p} size=0x{:X} entry=0x{:X}\n",
+        image.size, image.entry
+    ));
+    let handler = AddVectoredExceptionHandler(1, Some(mapped_exception_filter));
+    if handler.is_null() {
+        return Err("AddVectoredExceptionHandler failed".into());
+    }
     let result = map_at(base.cast(), &image, bytes);
     if let Err(error) = result {
         VirtualFree(base, 0, MEM_RELEASE);
         return Err(error);
     }
+    log_loader_panic("mapped loader: sections copied\n");
     relocate(base.cast(), &image, image.preferred_base)?;
+    log_loader_panic("mapped loader: relocations applied\n");
     resolve_imports(base.cast(), &image)?;
+    log_loader_panic("mapped loader: imports resolved\n");
     protect_sections(base.cast(), &image)?;
+    log_loader_panic("mapped loader: sections protected\n");
     register_exceptions(base.cast(), &image)?;
-    initialize_tls(base.cast(), &image)?;
-    // A Rust GUI executable expects its normal process entry point, not DllMain.
-    let entry: unsafe extern "C" fn() =
-        std::mem::transmute(base.cast::<u8>().add(image.entry as usize));
-    entry();
-    Ok(())
+    log_loader_panic("mapped loader: exception table registered\n");
+    // This is the MSVC CRT entry (__security_init_cookie followed by
+    // __scrt_common_main_seh), not WinMain or a thread-start routine. Invoke
+    // it with its actual no-argument signature on a fresh native thread, where
+    // the loader's Rust current-thread state is not installed.
+    let context = Box::into_raw(Box::new(ClientThread {
+        base: base.cast(),
+        image,
+    }));
+    let thread = CreateThread(
+        null_mut(),
+        0,
+        Some(client_thread_entry),
+        context.cast(),
+        0,
+        null_mut(),
+    );
+    if thread.is_null() {
+        drop(Box::from_raw(context));
+        return Err(format!(
+            "CreateThread for mapped client failed: {}",
+            GetLastError()
+        ));
+    }
+    let wait = WaitForSingleObject(thread, INFINITE);
+    if wait == WAIT_FAILED {
+        let error = GetLastError();
+        let _ = CloseHandle(thread);
+        return Err(format!(
+            "WaitForSingleObject on mapped client thread failed: {error}"
+        ));
+    }
+    let mut code = 0_u32;
+    if GetExitCodeThread(thread, &mut code) == 0 {
+        let error = GetLastError();
+        let _ = CloseHandle(thread);
+        return Err(format!("GetExitCodeThread failed: {error}"));
+    }
+    let _ = CloseHandle(thread);
+    log_loader_panic(&format!(
+        "mapped loader: client thread exited code {code}\n"
+    ));
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("mapped client exited through CRT with code {code}"))
+    }
 }
 
 unsafe fn map_at(base: *mut u8, image: &Image, bytes: &[u8]) -> Result<(), String> {
@@ -554,67 +675,6 @@ unsafe fn register_exceptions(base: *mut u8, image: &Image) -> Result<(), String
     Ok(())
 }
 
-unsafe fn initialize_tls(base: *mut u8, image: &Image) -> Result<(), String> {
-    let (rva, size) = image.directories[TLS];
-    if size == 0 {
-        return Ok(());
-    }
-    image_range(image.size, rva as usize, size_of::<IMAGE_TLS_DIRECTORY64>())?;
-    let tls = &*base.add(rva as usize).cast::<IMAGE_TLS_DIRECTORY64>();
-    if tls.AddressOfIndex != 0 {
-        let index = TlsAlloc();
-        if index == TLS_OUT_OF_INDEXES {
-            return Err("TlsAlloc failed".into());
-        }
-        let slot = base_from_va(base, tls.AddressOfIndex, image.size)?;
-        *slot.cast::<u32>() = index;
-        // Copy initial TLS data into this thread's slot. Static Rust binaries
-        // normally have no TLS directory, but a nonempty one is not skipped.
-        if tls.StartAddressOfRawData != 0 {
-            let length = tls
-                .EndAddressOfRawData
-                .checked_sub(tls.StartAddressOfRawData)
-                .ok_or_else(|| "invalid TLS raw data range".to_owned())?
-                as usize;
-            let source = base_from_va(base, tls.StartAddressOfRawData, image.size)?;
-            let data = vec![0_u8; length + tls.SizeOfZeroFill as usize].into_boxed_slice();
-            copy_nonoverlapping(source, data.as_ptr() as *mut u8, length);
-            let data = Box::leak(data);
-            if TlsSetValue(index, data.as_mut_ptr().cast()) == 0 {
-                return Err("TlsSetValue failed".into());
-            }
-        } else if TlsSetValue(index, null_mut()) == 0 {
-            return Err("TlsSetValue failed".into());
-        }
-    }
-    if tls.AddressOfCallBacks != 0 {
-        let callbacks = base_from_va(base, tls.AddressOfCallBacks, image.size)?;
-        let callbacks_rva = tls.AddressOfCallBacks - base as u64;
-        for index in 0..4096_usize {
-            image_range(image.size, callbacks_rva as usize + index * 8, 8)?;
-            let callback = *callbacks.add(index * 8).cast::<usize>();
-            if callback == 0 {
-                return Ok(());
-            }
-            let callback: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) =
-                std::mem::transmute(callback);
-            callback(base.cast(), DLL_PROCESS_ATTACH, null_mut());
-        }
-        return Err("TLS callback array has no terminator".into());
-    }
-    Ok(())
-}
-
-unsafe fn base_from_va(base: *mut u8, address: u64, image_size: usize) -> Result<*mut u8, String> {
-    // Relocations above have already rebased every VA in the TLS directory.
-    // Resolve it against the actual allocation, not its preferred image base.
-    let offset = address
-        .checked_sub(base as u64)
-        .filter(|offset| *offset < image_size as u64)
-        .ok_or_else(|| "TLS address is outside payload image".to_owned())?;
-    Ok(base.add(offset as usize))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,17 +701,6 @@ mod tests {
         let end = loader.len();
         loader[end - 1] ^= 1;
         assert!(extract_loader_payload(&loader).is_err());
-    }
-
-    #[test]
-    fn tls_addresses_use_relocated_base() {
-        let preferred = 0x140000000_u64;
-        let relocated = 0x200000000_usize;
-        let offset = 0x1234_usize;
-        let rebased_address = relocated as u64 + offset as u64;
-        let address = unsafe { base_from_va(relocated as *mut u8, rebased_address, 0x10000) };
-        assert_eq!(address.unwrap(), relocated.wrapping_add(offset) as *mut u8);
-        assert!(unsafe { base_from_va(relocated as *mut u8, preferred, 0x10000) }.is_err());
     }
 
     #[test]
