@@ -59,3 +59,7 @@ required-features = ["builder"]
 name = "godplays_loader"
 path = "src/bin/godplays_loader.rs"
 required-features = ["loader"]
+
+[[bin]]
+name = "godplays_hwid"
+path = "src/bin/godplays_hwid.rs"

@@ -688,6 +688,179 @@ struct TlsDirectory {
     characteristics: u32,
 }
 
+// LdrpInitializeProcess calls RtlImageDirectoryEntryToData with the TLS
+// directory index. Match the instruction operands, not the caller's RVA or
+// the call displacement: both change when ntdll is rebuilt. .pdata supplies
+// the function boundary, so no guessed backwards offset is needed.
+const TLS_DIRECTORY_CALL_PREFIX: [u8; 15] = [
+    0x44, 0x8d, 0x46, 0x09, // lea r8d, [rsi + 9]
+    0x4c, 0x8d, 0x4c, 0x24, 0x34, // lea r9, [rsp + 0x34]
+    0xb2, 0x01, // mov dl, 1
+    0x48, 0x8b, 0x49, 0x30, // mov rcx, [rcx + 0x30]
+];
+const TLS_DIRECTORY_CALL_SUFFIX: [u8; 8] = [
+    0x48, 0x8b, 0xd8, // mov rbx, rax
+    0x48, 0x85, 0xc0, // test rax, rax
+    0x0f, 0x84, // jz ...
+];
+
+fn tls_registration_offset(
+    text: &[u8],
+    text_rva: u32,
+    functions: &[u8],
+    directory_rva: u32,
+) -> Result<u32, String> {
+    if functions.len() % size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>() != 0 {
+        return Err("invalid ntdll exception table".into());
+    }
+    let mut found = None;
+    for entry in functions.chunks_exact(size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>()) {
+        let start = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+        let end = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+        if start >= end {
+            return Err("invalid ntdll runtime function range".into());
+        }
+        let Some(offset) = start.checked_sub(text_rva).map(|rva| rva as usize) else {
+            continue;
+        };
+        if end > text_rva.saturating_add(text.len() as u32) {
+            if start < text_rva.saturating_add(text.len() as u32) {
+                return Err("invalid ntdll runtime function range".into());
+            }
+            continue;
+        }
+        let Some(function) = (end - start)
+            .checked_sub(1)
+            .and_then(|size| text.get(offset..offset.checked_add(size as usize)?))
+        else {
+            continue;
+        };
+        for call in function.windows(TLS_DIRECTORY_CALL_PREFIX.len() + 5) {
+            if call[..TLS_DIRECTORY_CALL_PREFIX.len()] != TLS_DIRECTORY_CALL_PREFIX
+                || call[TLS_DIRECTORY_CALL_PREFIX.len()] != 0xe8
+            {
+                continue;
+            }
+            let call_offset = offset + call.as_ptr() as usize - function.as_ptr() as usize;
+            let displacement_offset = call_offset + TLS_DIRECTORY_CALL_PREFIX.len() + 1;
+            let displacement = i32::from_le_bytes(
+                text[displacement_offset..displacement_offset + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let next = text_rva as i64 + call_offset as i64 + 20;
+            if next + displacement as i64 != directory_rva as i64 {
+                continue;
+            }
+            if text.get(call_offset + 20..call_offset + 28)
+                != Some(TLS_DIRECTORY_CALL_SUFFIX.as_slice())
+            {
+                continue;
+            }
+            if found.replace(start).is_some() {
+                return Err("ambiguous ntdll TLS registration routine".into());
+            }
+        }
+    }
+    found.ok_or_else(|| "unsupported ntdll TLS registration call site".into())
+}
+
+unsafe fn find_tls_registration(ntdll: *mut u8, directory: usize) -> Result<*const u8, String> {
+    let dos = &*ntdll.cast::<IMAGE_DOS_HEADER>();
+    if dos.e_magic != MZ {
+        return Err("invalid ntdll image".into());
+    }
+    let headers = ntdll
+        .add(dos.e_lfanew as usize)
+        .cast::<IMAGE_NT_HEADERS64>();
+    if (*headers).Signature != PE
+        || (*headers).FileHeader.Machine != AMD64
+        || (*headers).OptionalHeader.Magic != OPTIONAL64
+        || (*headers).OptionalHeader.NumberOfRvaAndSizes <= EXCEPTION as u32
+    {
+        return Err("invalid ntdll PE64 headers".into());
+    }
+    let image_size = (*headers).OptionalHeader.SizeOfImage;
+    if !(0x1000..=64 * 1024 * 1024).contains(&image_size)
+        || directory < ntdll as usize
+        || directory - ntdll as usize >= image_size as usize
+    {
+        return Err("invalid ntdll export address".into());
+    }
+    let directory_rva = (directory - ntdll as usize) as u32;
+    let exception = (*headers).OptionalHeader.DataDirectory[EXCEPTION];
+    if dos.e_lfanew < size_of::<IMAGE_DOS_HEADER>() as i32
+        || (dos.e_lfanew as usize)
+            .checked_add(size_of::<IMAGE_NT_HEADERS64>())
+            .filter(|end| *end <= image_size as usize)
+            .is_none()
+    {
+        return Err("invalid ntdll header range".into());
+    }
+    let section_count = (*headers).FileHeader.NumberOfSections as usize;
+    if section_count == 0 || section_count > 96 {
+        return Err("invalid ntdll section count".into());
+    }
+    let section_table_offset = (dos.e_lfanew as usize)
+        .checked_add(4 + 20 + (*headers).FileHeader.SizeOfOptionalHeader as usize)
+        .ok_or_else(|| "invalid ntdll section table".to_owned())?;
+    let section_table_size = section_count
+        .checked_mul(size_of::<IMAGE_SECTION_HEADER>())
+        .ok_or_else(|| "invalid ntdll section table size".to_owned())?;
+    if section_table_offset
+        .checked_add(section_table_size)
+        .filter(|end| *end <= image_size as usize)
+        .is_none()
+    {
+        return Err("ntdll section table is outside its image".into());
+    }
+    let section_table = ntdll
+        .add(section_table_offset)
+        .cast::<IMAGE_SECTION_HEADER>();
+    let mut text_range = None;
+    for index in 0..section_count {
+        let section = &*section_table.add(index);
+        let name_end = section
+            .Name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(section.Name.len());
+        if &section.Name[..name_end] == b".text" {
+            let start = section.VirtualAddress;
+            let end = start
+                .checked_add(section.Misc.VirtualSize)
+                .ok_or_else(|| "invalid ntdll executable section".to_owned())?;
+            if start < image_size && end <= image_size {
+                text_range = Some((start, end));
+            }
+            break;
+        }
+    }
+    let (text_start, text_end) =
+        text_range.ok_or_else(|| "ntdll has no executable .text section".to_owned())?;
+    if exception.Size as usize % size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>() != 0 {
+        return Err("invalid ntdll exception table".into());
+    }
+    exception
+        .VirtualAddress
+        .checked_add(exception.Size)
+        .filter(|end| *end <= image_size)
+        .ok_or_else(|| "invalid ntdll exception table range".to_owned())?;
+    let offset = tls_registration_offset(
+        slice::from_raw_parts(
+            ntdll.add(text_start as usize),
+            (text_end - text_start) as usize,
+        ),
+        text_start,
+        slice::from_raw_parts(
+            ntdll.add(exception.VirtualAddress as usize),
+            exception.Size as usize,
+        ),
+        directory_rva,
+    )?;
+    Ok(ntdll.add(offset as usize))
+}
+
 /// Register the mapped image's static TLS with the native Windows loader.
 /// RtlAddFunctionTable only registers unwind information; it does not create
 /// the per-thread blocks that Rust accesses through GS:[0x58].
@@ -740,28 +913,10 @@ unsafe fn register_tls(base: *mut u8, image: &Image) -> Result<(), String> {
     }
     let directory = GetProcAddress(ntdll, c"RtlImageDirectoryEntryToData".as_ptr().cast())
         .ok_or_else(|| "RtlImageDirectoryEntryToData is unavailable".to_owned())?;
-    // This call site and its containing function were verified against the
-    // installed ntdll. Both guards are mandatory: these are private routines,
-    // so an OS update must never turn a stale offset into an indirect call.
-    let call_site = (directory as usize)
-        .checked_sub(0x787)
-        .ok_or_else(|| "invalid ntdll address".to_owned())? as *const u8;
-    let caller: [u8; 32] = [
-        0x44, 0x8d, 0x46, 0x09, 0x4c, 0x8d, 0x4c, 0x24, 0x34, 0xb2, 0x01, 0x48, 0x8b, 0x49, 0x30,
-        0xe8, 0x73, 0x07, 0x00, 0x00, 0x48, 0x8b, 0xd8, 0x48, 0x85, 0xc0, 0x0f, 0x84, 0x5f, 0x02,
-        0x00, 0x00,
-    ];
-    if slice::from_raw_parts(call_site, caller.len()) != caller {
-        return Err("unsupported ntdll TLS registration call site".into());
-    }
-    let start = call_site.sub(0x79);
-    let prologue: [u8; 25] = [
-        0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x5b, 0x10, 0x49, 0x89, 0x73, 0x18, 0x57, 0x41, 0x54, 0x41,
-        0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xec, 0x00, 0x01,
-    ];
-    if slice::from_raw_parts(start, prologue.len()) != prologue {
-        return Err("unsupported ntdll static TLS registration routine".into());
-    }
+    // This private routine is located through its exported callee and the
+    // runtime-function table. An unknown or ambiguous instruction sequence
+    // must still abort rather than turn into an unchecked indirect call.
+    let start = find_tls_registration(ntdll.cast(), directory as usize)?;
     type HandleTlsData = unsafe extern "system" fn(*mut c_void) -> i32;
     let register: HandleTlsData = std::mem::transmute(start);
     // Minimal LDR_DATA_TABLE_ENTRY fields consumed by this ntdll routine.
@@ -818,6 +973,102 @@ mod tests {
         let end = loader.len();
         loader[end - 1] ^= 1;
         assert!(extract_loader_payload(&loader).is_err());
+    }
+
+    fn tls_resolution_fixture(start: u32, call: u32, target: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut text = vec![0xcc; 0x3400];
+        let offset = call.saturating_sub(0x1000) as usize;
+        text[offset..offset + TLS_DIRECTORY_CALL_PREFIX.len()]
+            .copy_from_slice(&TLS_DIRECTORY_CALL_PREFIX);
+        text[offset + 15] = 0xe8;
+        let displacement = target as i64 - (call + 20) as i64;
+        text[offset + 16..offset + 20].copy_from_slice(&(displacement as i32).to_le_bytes());
+        text[offset + 20..offset + 28].copy_from_slice(&TLS_DIRECTORY_CALL_SUFFIX);
+        let mut functions = Vec::new();
+        functions.extend_from_slice(&start.to_le_bytes());
+        functions.extend_from_slice(&(start + 0x150).to_le_bytes());
+        functions.extend_from_slice(&0_u32.to_le_bytes());
+        (text, functions)
+    }
+
+    #[test]
+    fn resolves_the_local_ntdll_tls_registration_routine() {
+        unsafe {
+            let ntdll_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+            let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
+            assert!(!ntdll.is_null());
+            let directory = GetProcAddress(ntdll, c"RtlImageDirectoryEntryToData".as_ptr().cast())
+                .expect("local RtlImageDirectoryEntryToData export");
+            let start = find_tls_registration(ntdll.cast(), directory as usize)
+                .expect("local ntdll TLS registration resolver")
+                .cast_mut();
+            let dos = &*ntdll.cast::<IMAGE_DOS_HEADER>();
+            let headers = &*ntdll
+                .add(dos.e_lfanew as usize)
+                .cast::<IMAGE_NT_HEADERS64>();
+            let table = ntdll
+                .add(headers.OptionalHeader.DataDirectory[EXCEPTION].VirtualAddress as usize)
+                .cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+            let entry = std::slice::from_raw_parts(
+                table,
+                headers.OptionalHeader.DataDirectory[EXCEPTION].Size as usize
+                    / size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>(),
+            )
+            .iter()
+            .find(|entry| ntdll.add(entry.BeginAddress as usize) as usize == start as usize)
+            .expect("TLS routine must be at a .pdata function start");
+            assert_eq!(
+                start as usize,
+                ntdll.add(entry.BeginAddress as usize) as usize
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_tls_routine_from_pdata_and_relative_call() {
+        let (text, functions) = tls_resolution_fixture(0x2000, 0x2100, 0x18000);
+        assert_eq!(
+            tls_registration_offset(&text, 0x1000, &functions, 0x18000),
+            Ok(0x2000)
+        );
+        // The call target is deliberately different from the local ntdll's
+        // displacement, so this test cannot pass by restoring that offset.
+        let (text, functions) = tls_resolution_fixture(0x2000, 0x2100, 0x15000);
+        assert_eq!(
+            tls_registration_offset(&text, 0x1000, &functions, 0x15000),
+            Ok(0x2000)
+        );
+    }
+
+    #[test]
+    fn rejects_wrong_tls_target_and_ambiguous_routines() {
+        let (text, functions) = tls_resolution_fixture(0x2000, 0x2100, 0x18000);
+        assert!(tls_registration_offset(&text, 0x1000, &functions, 0x19000).is_err());
+
+        let (text, mut functions) = tls_resolution_fixture(0x2000, 0x2100, 0x18000);
+        let second_start = 0x2000_u32 + 0x150;
+        // Duplicate the same resolved function range; .pdata records may overlap.
+        functions.extend_from_slice(&0x2000_u32.to_le_bytes());
+        functions.extend_from_slice(&(second_start + 0x150).to_le_bytes());
+        functions.extend_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(
+            tls_registration_offset(&text, 0x1000, &functions, 0x18000),
+            Err("ambiguous ntdll TLS registration routine".into())
+        );
+    }
+
+    #[test]
+    fn rejects_bad_tls_metadata() {
+        let (text, functions) = tls_resolution_fixture(0x0800, 0x0900, 0x18000);
+        assert!(tls_registration_offset(&text, 0x1000, &functions, 0x18000).is_err());
+        let (text, mut functions) = tls_resolution_fixture(0x2000, 0x2100, 0x18000);
+        functions.extend_from_slice(&0x1000_u32.to_le_bytes());
+        functions.extend_from_slice(&0x5000_u32.to_le_bytes());
+        functions[4..8].copy_from_slice(&0x5000_u32.to_le_bytes());
+        assert!(tls_registration_offset(&text, 0x1000, &functions, 0x18000).is_err());
+        let (text, mut functions) = tls_resolution_fixture(0x2000, 0x2100, 0x18000);
+        functions.pop();
+        assert!(tls_registration_offset(&text, 0x1000, &functions, 0x18000).is_err());
     }
 
     #[test]
