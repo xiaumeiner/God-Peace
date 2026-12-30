@@ -8,6 +8,7 @@ mod config;
 mod display;
 mod game;
 mod history;
+#[cfg(not(feature = "standalone"))]
 mod license;
 mod memory;
 mod menu;
@@ -140,6 +141,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         run_window_tracking_test(pid);
         return Ok(());
     }
+    #[cfg(not(feature = "standalone"))]
     validate_license()?;
     validate_game()?;
     let config = Arc::new(Latest::default());
@@ -170,6 +172,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
     result
 }
 
+#[cfg(not(feature = "standalone"))]
 fn validate_license() -> Result<(), String> {
     // This check runs offline before any game process access. On failure the
     // dialog can copy the recipient's HWID without creating auxiliary files.

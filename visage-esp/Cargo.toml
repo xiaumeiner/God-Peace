@@ -10,6 +10,7 @@ publish = false
 [features]
 builder = []
 loader = []
+standalone = []
 
 [dependencies]
 windows-sys = { version = "0.59", features = [
@@ -49,6 +50,11 @@ strip = "symbols"
 [[bin]]
 name = "godplays"
 path = "src/main.rs"
+
+[[bin]]
+name = "godplays_standalone"
+path = "src/main.rs"
+required-features = ["standalone"]
 
 [[bin]]
 name = "godplays_builder"
